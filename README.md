@@ -62,9 +62,9 @@ A software requirements analysis tool that uses multiple LLMs (Large Language Mo
 
 The system supports three LLM providers:
 
-1. **DeepSeek**: Uses the DeepSeek chat model
+1. **DeepSeek**: Uses the DeepSeek chat model (Gets updated to latest version with the api directly)
 2. **OpenAI**: Uses the GPT models (default: gpt-o4-mini (high reasoning))
-3. **Claude**: Uses Claude models (default: claude-3-7-sonnet-20250219)
+3. **Claude**: Uses Claude models (default: claude-sonnet-4-20250514)
 
 ### Aggregation Methods
 
