@@ -1,9 +1,4 @@
-# Requirements Analyzer with Multi-LLM Support
-## This is a production branch, switch to local development branch
- ```
-   git checkout local
- ```
-
+# Requirements Analyzer with Multi-LLM Support ([ASE-NIER 2025 Accepted paper](https://conf.researchr.org/details/ase-2025/ase-2025-nier-track/13/Detecting-and-Repairing-Incomplete-Software-Requirements-with-Multi-LLM-Ensembles))
 
 A software requirements analysis tool that uses multiple LLMs (Large Language Models) to generate domain models, detect missing requirements, and analyze requirement completeness.
 
@@ -104,3 +99,4 @@ When multiple LLMs are selected, their results can be combined using different m
 5. Add the new model to the available models in `config.py`
 
 ## License
+
