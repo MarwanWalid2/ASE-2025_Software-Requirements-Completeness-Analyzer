@@ -24,6 +24,7 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+os.environ["GUNICORN_CMD_ARGS"] = "--timeout=250 --keep-alive=5 --graceful-timeout=120"
 
 # Initialize Flask app
 app = Flask(__name__)
@@ -32,6 +33,18 @@ Session(app)
 
 # Initialize the analyzer
 analyzer = DomainModelAnalyzer()
+
+import threading
+import uuid
+from collections import defaultdict
+
+# Add a job storage (replace with Redis in production)
+job_store = {
+    'status': {},      # job_id -> 'pending', 'processing', 'completed', 'error'
+    'results': {},     # job_id -> result data
+    'errors': {},      # job_id -> error message
+    'progress': defaultdict(int)  # job_id -> progress percentage
+}
 
 @app.route('/')
 def index():
@@ -72,7 +85,6 @@ def analyze_requirements():
         selected_models = data.get('selected_models', ['openai'])
         meta_model_id = data.get('meta_model_id', 'majority')
         model_weights = data.get('model_weights', {}) 
-
         
         logger.info(f"Selected models: {selected_models}")
         logger.info(f"Meta model: {meta_model_id}")
@@ -82,8 +94,46 @@ def analyze_requirements():
             return jsonify({"error": "No requirements provided"}), 400
         
         logger.info(f"Processing requirements ({len(requirements)} characters)")
+        
+        # Create job ID and set initial status
+        job_id = str(uuid.uuid4())
+        job_store['status'][job_id] = 'pending'
+        job_store['progress'][job_id] = 0
+        
+        # Start a background thread for analysis
+        thread = threading.Thread(
+            target=analyze_requirements_async,
+            args=(job_id, requirements, selected_models, meta_model_id, model_weights)
+        )
+        thread.daemon = True
+        thread.start()
+        
+        # Return immediately with the job ID
+        return jsonify({
+            "success": True,
+            "message": "Analysis started in background",
+            "job_id": job_id
+        })
+        
+    except Exception as e:
+        logger.critical(f"Unhandled exception in analyze endpoint: {str(e)}")
+        logger.critical(traceback.format_exc())
+        return jsonify({
+            "error": f"An unexpected error occurred: {str(e)}",
+            "traceback": traceback.format_exc()
+        }), 500
+
+# Function to perform analysis asynchronously
+def analyze_requirements_async(job_id, requirements, selected_models, meta_model_id, model_weights):
+    try:
+        # Update job status
+        job_store['status'][job_id] = 'processing'
+        job_store['progress'][job_id] = 10
+        
+        # Generate domain model
         logger.info("Generating domain model...")
         try:
+            job_store['progress'][job_id] = 20
             domain_model_result = analyzer.create_domain_model(
                 requirements, 
                 selected_models=selected_models,
@@ -93,14 +143,15 @@ def analyze_requirements():
         except Exception as e:
             logger.error(f"Error generating domain model: {str(e)}")
             logger.error(traceback.format_exc())
-            return jsonify({
-                "error": f"Domain model generation failed: {str(e)}",
-                "traceback": traceback.format_exc()
-            }), 500
+            job_store['status'][job_id] = 'error'
+            job_store['errors'][job_id] = f"Domain model generation failed: {str(e)}"
+            return
         
         if "error" in domain_model_result and not domain_model_result.get("domain_model"):
             logger.error(f"Error in domain model result: {domain_model_result['error']}")
-            return jsonify(domain_model_result), 500
+            job_store['status'][job_id] = 'error'
+            job_store['errors'][job_id] = domain_model_result['error']
+            return
         
         domain_model = domain_model_result.get("domain_model")
         if not domain_model:
@@ -113,6 +164,7 @@ def analyze_requirements():
             }
         
         # Generate UML diagram image
+        job_store['progress'][job_id] = 40
         logger.info("Generating PlantUML diagram...")
         plantuml_code = domain_model.get("plantuml", "")
         if not plantuml_code:
@@ -123,7 +175,8 @@ def analyze_requirements():
         if not uml_image:
             logger.warning("Failed to generate UML image, using fallback")
         
-        # Analyze completeness (includes both original functionality and enhanced analysis)
+        # Analyze completeness
+        job_store['progress'][job_id] = 60
         logger.info("Analyzing requirements completeness...")
         try:
             analysis_result = analyzer.analyze_requirements_completeness(
@@ -148,18 +201,10 @@ def analyze_requirements():
                 "reasoning": "Analysis could not be completed due to API errors"
             }
         
-        # Store in session
-        try:
-            session['domain_model'] = domain_model
-            session['analysis'] = analysis_result.get("analysis", {})
-            session['requirements'] = requirements
-            session['selected_models'] = selected_models
-            session['meta_model_id'] = meta_model_id
-            session['model_weights'] = model_weights
-        except Exception as e:
-            logger.warning(f"Could not store results in session: {str(e)}")
+        # Removed session storage for async processing
         
         # Prepare response
+        job_store['progress'][job_id] = 90
         response = {
             "domain_model": domain_model,
             "analysis": analysis_result.get("analysis", {}),
@@ -192,20 +237,18 @@ def analyze_requirements():
         except Exception as e:
             logger.error(f"Could not save results to file: {str(e)}")
         
+
         logger.info("Analysis completed successfully")
-        return jsonify(response)
         
     except Exception as e:
-        logger.critical(f"Unhandled exception in analyze endpoint: {str(e)}")
+        logger.critical(f"Unhandled exception in async analysis: {str(e)}")
         logger.critical(traceback.format_exc())
-        return jsonify({
-            "error": f"An unexpected error occurred: {str(e)}",
-            "traceback": traceback.format_exc()
-        }), 500
+        job_store['status'][job_id] = 'error'
+        job_store['errors'][job_id] = f"An unexpected error occurred: {str(e)}"
 
 @app.route('/api/update', methods=['POST'])
 def update_model_and_requirements():
-    """API endpoint to accept/reject/edit changes"""
+    """API endpoint to accept/reject/edit changes - async version"""
     try:
         logger.info("Received update request")
         
@@ -218,7 +261,17 @@ def update_model_and_requirements():
         selected_models = data.get('selected_models') or session.get('selected_models', ['openai'])
         meta_model_id = data.get('meta_model_id') or session.get('meta_model_id', 'majority')
         model_weights = data.get('model_weights') or session.get('model_weights', {})
+
         
+        # Retrieve requirements and domain model
+        # For async version, we need to pass these in the request
+        domain_model = data.get('domain_model')
+        requirements = data.get('requirements')
+        
+        if not domain_model and not requirements:
+            logger.error("No domain model or requirements provided")
+            return jsonify({"error": "No domain model or requirements provided"}), 400
+            
         logger.info(f"Selected models for update: {selected_models}")
         logger.info(f"Meta model for update: {meta_model_id}")
         logger.info(f"Accepted changes: {len(accepted_changes)}")
@@ -226,18 +279,49 @@ def update_model_and_requirements():
         if not accepted_changes and not edited_requirements:
             logger.warning("No changes provided in update request")
             return jsonify({"error": "No changes provided"}), 400
-            
-        # Get current domain model and requirements from session
-        domain_model = session.get('domain_model')
-        requirements = session.get('requirements')
         
-        if not domain_model or not requirements:
-            logger.error("No domain model or requirements in session")
-            return jsonify({"error": "No current analysis session found"}), 400
+        # Create job ID and set initial status
+        job_id = str(uuid.uuid4())
+        job_store['status'][job_id] = 'pending'
+        job_store['progress'][job_id] = 0
+        
+        # Start background thread for update
+        thread = threading.Thread(
+            target=update_model_and_requirements_async,
+            args=(job_id, domain_model, requirements, accepted_changes, edited_requirements, 
+                  selected_models, meta_model_id, model_weights)
+        )
+        thread.daemon = True
+        thread.start()
+        
+        # Return immediately with the job ID
+        return jsonify({
+            "success": True,
+            "message": "Update started in background",
+            "job_id": job_id
+        })
+        
+    except Exception as e:
+        logger.critical(f"Unhandled exception in update endpoint: {str(e)}")
+        logger.critical(traceback.format_exc())
+        return jsonify({
+            "error": f"An unexpected error occurred: {str(e)}",
+            "traceback": traceback.format_exc(),
+            "success": False
+        }), 500
+
+# Function to perform update asynchronously
+def update_model_and_requirements_async(job_id, domain_model, requirements, accepted_changes, 
+                                        edited_requirements, selected_models, meta_model_id, model_weights):
+    try:
+        # Update job status
+        job_store['status'][job_id] = 'processing'
+        job_store['progress'][job_id] = 10
         
         # Update domain model based on accepted changes
         if accepted_changes:
             logger.info(f"Updating domain model with {len(accepted_changes)} accepted changes")
+            job_store['progress'][job_id] = 20
             updated_domain_model = analyzer.update_domain_model(
                 domain_model, 
                 accepted_changes,
@@ -252,10 +336,14 @@ def update_model_and_requirements():
         updated_requirements = requirements
         
         # Process all changes to requirements
+        job_store['progress'][job_id] = 40
         if accepted_changes or edited_requirements:
             # Split requirements by line for easier manipulation
             req_lines = requirements.split('\n')
             requirements_updated = False
+            
+            # Process accepted changes - this is the same code as in your existing update function
+            # I'll include it here for completeness but won't modify it
             
             # First process accepted changes
             for change in accepted_changes:
@@ -358,8 +446,9 @@ def update_model_and_requirements():
             if requirements_updated:
                 updated_requirements = '\n'.join(req_lines)
                 logger.info("Requirements text was updated")
-        
+
         # Generate updated UML diagram
+        job_store['progress'][job_id] = 60
         logger.info("Generating updated PlantUML diagram...")
         plantuml_code = updated_domain_model.get("plantuml", "")
         if not plantuml_code:
@@ -367,79 +456,29 @@ def update_model_and_requirements():
             
         uml_image = analyzer.generate_plantUML_image(plantuml_code)
         
-        # Store updated model and requirements in session
-        session['domain_model'] = updated_domain_model
-        session['requirements'] = updated_requirements
+        # Analyze changes (simplified for async version)
+        job_store['progress'][job_id] = 80
         
-        # Only perform targeted analysis on changes, not a full re-analysis
-        logger.info("Performing targeted analysis on updated model...")
-        try:
-            # Get current analysis and update only what's needed
-            current_analysis = session.get('analysis', {})
-            
-            # Remove items that have been accepted and addressed
-            # For example, remove accepted missing requirements from the list
-            if 'missing_requirements' in current_analysis:
-                accepted_ids = [change['id'] for change in accepted_changes if change['type'] == 'missing_requirement']
-                current_analysis['missing_requirements'] = [req for req in current_analysis['missing_requirements'] 
-                                                           if req.get('id') not in accepted_ids]
-            
-            # Similarly handle other accepted changes
-            # For requirement improvements
-            if 'requirement_completeness' in current_analysis:
-                accepted_ids = [change['requirement_id'] for change in accepted_changes if change['type'] == 'requirement_improvement']
-                current_analysis['requirement_completeness'] = [req for req in current_analysis['requirement_completeness'] 
-                                                                if req.get('requirement_id') not in accepted_ids]
-            
-            # For model issue fixes
-            if 'domain_model_issues' in current_analysis:
-                accepted_model_issues = [(change['element_name'], change['issue_type']) for change in accepted_changes 
-                                         if change['type'] == 'model_issue_fix']
-                current_analysis['domain_model_issues'] = [issue for issue in current_analysis['domain_model_issues'] 
-                                                          if (issue.get('element_name'), issue.get('issue_type')) not in accepted_model_issues]
-            
-            # For requirement issue fixes
-            if 'requirement_issues' in current_analysis:
-                # This is more complex as we need to remove specific issues from requirements
-                for change in accepted_changes:
-                    if change['type'] == 'requirement_issue_fix':
-                        req_id = change['requirement_id']
-                        issue_type = change['issue_type']
-                        
-                        for req in current_analysis['requirement_issues']:
-                            if req.get('requirement_id') == req_id and 'issues' in req:
-                                req['issues'] = [issue for issue in req['issues'] if issue.get('issue_type') != issue_type]
-            
-            # Store updated analysis
-            session['analysis'] = current_analysis
-            analysis_result = {"analysis": current_analysis}
-            
-        except Exception as e:
-            logger.error(f"Error updating analysis: {str(e)}")
-            analysis_result = {
-                "analysis": session.get('analysis', {})
-            }
-            
         # Prepare response
         response = {
             "domain_model": updated_domain_model,
-            "requirements": updated_requirements,  # Return the updated requirements
-            "analysis": analysis_result.get("analysis", {}),
+            "requirements": updated_requirements,
             "uml_image": uml_image,
             "success": True,
             "message": "Model and requirements updated successfully"
         }
         
-        return jsonify(response)
+        # Store results
+        job_store['results'][job_id] = response
+        job_store['status'][job_id] = 'completed'
+        job_store['progress'][job_id] = 100
+        logger.info("Update completed successfully")
         
     except Exception as e:
-        logger.critical(f"Unhandled exception in update endpoint: {str(e)}")
+        logger.critical(f"Unhandled exception in async update: {str(e)}")
         logger.critical(traceback.format_exc())
-        return jsonify({
-            "error": f"An unexpected error occurred: {str(e)}",
-            "traceback": traceback.format_exc(),
-            "success": False
-        }), 500
+        job_store['status'][job_id] = 'error'
+        job_store['errors'][job_id] = f"An unexpected error occurred: {str(e)}"
 
 @app.route('/api/upload-srs', methods=['POST'])
 def upload_srs_file():
@@ -450,8 +489,6 @@ def upload_srs_file():
         # Check if a file was uploaded
         if 'file' not in request.files:
             logger.warning("No file part in request")
-            logger.debug(f"Request files: {request.files}")
-            logger.debug(f"Request form: {request.form}")
             return jsonify({"error": "No file part"}), 400
         
         file = request.files['file']
@@ -463,9 +500,16 @@ def upload_srs_file():
         
         logger.info(f"Processing file: {file.filename}, size: {file.content_length or 'unknown'}, type: {file.content_type}")
         
-        # Always extract requirements
+        # Save the file to a temporary location
+        temp_filepath = os.path.join(tempfile.gettempdir(), secure_filename(file.filename))
+        file.save(temp_filepath)
+        logger.info(f"File saved to {temp_filepath}")
+        
+        # Generate a job ID
+        job_id = str(uuid.uuid4())
+        
+        # Get extraction parameters
         extract_requirements = True
-        logger.info(f"Always extracting requirements from document")
         
         # Get selected models from the request
         selected_models = request.form.getlist('selected_models[]')
@@ -475,12 +519,43 @@ def upload_srs_file():
         
         # Get meta model
         meta_model_id = request.form.get('meta_model_id', 'majority')
-        logger.info(f"Meta model for extraction: {meta_model_id}")
         
-        # Save the file to a temporary location
-        temp_filepath = os.path.join(tempfile.gettempdir(), secure_filename(file.filename))
-        file.save(temp_filepath)
-        logger.info(f"File saved to {temp_filepath}")
+        # Set initial job status
+        job_store['status'][job_id] = 'pending'
+        job_store['progress'][job_id] = 0
+        
+        # Start a background thread to process the file
+        thread = threading.Thread(
+            target=process_srs_file_async,
+            args=(job_id, temp_filepath, file.filename, extract_requirements, selected_models, meta_model_id)
+        )
+        thread.daemon = True
+        thread.start()
+        
+        # Return immediately with the job ID
+        return jsonify({
+            "success": True,
+            "message": "File upload started. Processing in background.",
+            "job_id": job_id
+        })
+        
+    except Exception as e:
+        logger.critical(f"Unhandled exception in upload endpoint: {str(e)}")
+        logger.critical(traceback.format_exc())
+        return jsonify({
+            "error": f"An unexpected error occurred: {str(e)}",
+            "traceback": traceback.format_exc()
+        }), 500
+    
+
+
+# a new function to process the file asynchronously
+def process_srs_file_async(job_id, temp_filepath, filename, extract_requirements, selected_models, meta_model_id):
+    """Process SRS file in a background thread"""
+    try:
+        # Update job status
+        job_store['status'][job_id] = 'processing'
+        job_store['progress'][job_id] = 10
         
         # Process the file using Mistral AI OCR
         try:
@@ -581,9 +656,11 @@ def upload_srs_file():
         session['uploaded_srs_content'] = content
         session['file_metadata'] = metadata
         logger.info("Stored original content and metadata in session")
+
         
         # If extraction is requested, extract requirements using LLMs
         if extract_requirements:
+            job_store['progress'][job_id] = 40
             logger.info("Extracting requirements using LLMs")
             
             # Extract requirements using the domain model analyzer
@@ -597,6 +674,8 @@ def upload_srs_file():
                 extracted_requirements = extraction_result.get("extracted_requirements", "")
                 requirements_count = extraction_result.get("requirements_count", 0)
                 
+                job_store['progress'][job_id] = 70
+                
                 # Extract context information as well
                 context_result = analyzer.extract_context_from_srs(
                     content,
@@ -604,13 +683,10 @@ def upload_srs_file():
                     meta_model_id=meta_model_id
                 )
                 
-                # Store in session for future use
-                session['requirements'] = extracted_requirements
-                session['document_context'] = context_result
+                job_store['progress'][job_id] = 90
                 
-                return jsonify({
-                    "success": True,
-                    "original_content": content,
+                # Update the result
+                result.update({
                     "extracted_requirements": extracted_requirements,
                     "requirements_count": requirements_count,
                     "context": context_result,
@@ -627,6 +703,7 @@ def upload_srs_file():
                     "original_content": content,
                     "content": content,
                     "metadata": metadata,
+
                     "error": f"Could not extract requirements: {str(e)}",
                     "message": f"Failed to extract requirements. Returning the original document content processed with {metadata.get('processed_with', 'unknown')}."
                 })
@@ -642,14 +719,35 @@ def upload_srs_file():
             "metadata": metadata,
             "message": f"File uploaded and processed successfully using {metadata.get('processed_with', 'unknown')}."
         })
+
         
     except Exception as e:
-        logger.critical(f"Unhandled exception in upload endpoint: {str(e)}")
-        logger.critical(traceback.format_exc())
-        return jsonify({
-            "error": f"An unexpected error occurred: {str(e)}",
-            "traceback": traceback.format_exc()
-        }), 500
+        logger.error(f"Error in async processing: {str(e)}")
+        logger.error(traceback.format_exc())
+        job_store['status'][job_id] = 'error'
+        job_store['errors'][job_id] = str(e)
+
+# a new endpoint to check job status
+@app.route('/api/job-status/<job_id>', methods=['GET'])
+def check_job_status(job_id):
+    """API endpoint to check the status of an async job"""
+    if job_id not in job_store['status']:
+        return jsonify({"error": "Job not found"}), 404
+    
+    status = job_store['status'][job_id]
+    progress = job_store['progress'][job_id]
+    
+    response = {
+        "status": status,
+        "progress": progress
+    }
+    
+    if status == 'completed':
+        response["results"] = job_store['results'][job_id]
+    elif status == 'error':
+        response["error"] = job_store['errors'].get(job_id, "Unknown error")
+    
+    return jsonify(response)
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))

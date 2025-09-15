@@ -499,6 +499,7 @@ def extract_json_from_response(response_text: str,
     # Attempt 2: Parse with basic cleaning
     cleaned_text = clean_control_chars(primary_text_to_parse)
     if cleaned_text != primary_text_to_parse: # Only try if cleaning did something
+
         try:
             parsed_json = json.loads(cleaned_text)
             parsing_attempts_log.append(f"Parse with basic cleaning: SUCCESS type {type(parsed_json)}")
@@ -728,6 +729,7 @@ def validate_and_normalize_parsed_json(parsed_json: Any,
     """
     Validates if parsed_json is a dict and (optionally) contains expected_top_keys.
     If parsed_json is a list containing a single suitable dict, that dict is returned.
+
     """
     logger.debug(f"Validating parsed JSON. Expected top keys: {expected_top_keys}. Type: {type(parsed_json)}")
     

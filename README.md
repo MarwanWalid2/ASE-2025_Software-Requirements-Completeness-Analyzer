@@ -1,4 +1,9 @@
 # Requirements Analyzer with Multi-LLM Support
+## This is a production branch, switch to local development branch
+ ```
+   git checkout local
+ ```
+
 
 A software requirements analysis tool that uses multiple LLMs (Large Language Models) to generate domain models, detect missing requirements, and analyze requirement completeness.
 
@@ -17,6 +22,10 @@ A software requirements analysis tool that uses multiple LLMs (Large Language Mo
    git clone https://github.com/yourusername/requirements-analyzer.git
    cd requirements-analyzer
    ```
+1.5 This is a production branch, switch to local development branch
+ ```
+   git checkout local
+ ```
 
 2. Create and activate a virtual environment:
    ```

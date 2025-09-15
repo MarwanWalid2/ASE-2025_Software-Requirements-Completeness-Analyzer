@@ -196,6 +196,7 @@ class ClaudeAdapter(LLMAdapterBase):
                 # Make the API call
                 response = self.client.messages.create(**request_params)
                 self.rate_limit_reset_time = None
+
                 # Extract content properly when thinking is enabled
                 # Claude Sonnet 4 with thinking returns multiple content blocks
                 content_text = ""
