@@ -82,7 +82,7 @@ def analyze_requirements():
         requirements = data.get('requirements', '')
         
         # Get selected models from request or use default
-        selected_models = data.get('selected_models', ['deepseek'])
+        selected_models = data.get('selected_models', ['openai'])
         meta_model_id = data.get('meta_model_id', 'majority')
         model_weights = data.get('model_weights', {}) 
         
@@ -227,10 +227,17 @@ def analyze_requirements_async(job_id, requirements, selected_models, meta_model
             }
         }
         
-        # Store results
-        job_store['results'][job_id] = response
-        job_store['status'][job_id] = 'completed'
-        job_store['progress'][job_id] = 100
+        # Save the results to a JSON file
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        filename = f"analysis_results_{timestamp}.json"
+        try:
+            with open(filename, "w") as f:
+                json.dump(response, f, indent=2)
+            logger.info(f"Results saved to {filename}")
+        except Exception as e:
+            logger.error(f"Could not save results to file: {str(e)}")
+        
+
         logger.info("Analysis completed successfully")
         
     except Exception as e:
@@ -250,10 +257,11 @@ def update_model_and_requirements():
         accepted_changes = data.get('accepted_changes', [])
         edited_requirements = data.get('edited_requirements', [])
         
-        # Get selected models from request
-        selected_models = data.get('selected_models', ['deepseek'])
-        meta_model_id = data.get('meta_model_id', 'majority')
-        model_weights = data.get('model_weights', {})
+        # Get selected models from session or request
+        selected_models = data.get('selected_models') or session.get('selected_models', ['openai'])
+        meta_model_id = data.get('meta_model_id') or session.get('meta_model_id', 'majority')
+        model_weights = data.get('model_weights') or session.get('model_weights', {})
+
         
         # Retrieve requirements and domain model
         # For async version, we need to pass these in the request
@@ -474,7 +482,7 @@ def update_model_and_requirements_async(job_id, domain_model, requirements, acce
 
 @app.route('/api/upload-srs', methods=['POST'])
 def upload_srs_file():
-    """API endpoint to upload SRS documents with async processing"""
+    """API endpoint to upload and process SRS documents using Mistral AI OCR"""
     try:
         logger.info("Received SRS file upload request")
         
@@ -506,7 +514,8 @@ def upload_srs_file():
         # Get selected models from the request
         selected_models = request.form.getlist('selected_models[]')
         if not selected_models:
-            selected_models = ['claude']  # Default
+            selected_models = ['openai']  # Default
+        logger.info(f"Selected models for extraction: {selected_models}")
         
         # Get meta model
         meta_model_id = request.form.get('meta_model_id', 'majority')
@@ -548,78 +557,93 @@ def process_srs_file_async(job_id, temp_filepath, filename, extract_requirements
         job_store['status'][job_id] = 'processing'
         job_store['progress'][job_id] = 10
         
-        # Process the file based on its extension
-        file_extension = os.path.splitext(filename)[1].lower()
-        logger.info(f"Processing file with extension: {file_extension}")
-        content = ""
-        
-        if file_extension in ['.txt', '.md']:
-            # Plain text files
-            logger.info("Processing as text file")
-            with open(temp_filepath, 'r', encoding='utf-8', errors='replace') as f:
-                content = f.read()
-            logger.info(f"Read text file ({len(content)} characters)")
-        
-        elif file_extension in ['.docx']:
-            # Word documents using docx library
-            logger.info("Processing as DOCX file")
-            try:
-                import docx
-                doc = docx.Document(temp_filepath)
-                paragraphs = [p.text for p in doc.paragraphs]
-                content = '\n'.join(paragraphs)
-                logger.info(f"Processed DOCX file ({len(content)} characters)")
-            except ImportError:
-                error_msg = "Cannot process DOCX files. The python-docx library is not installed."
-                logger.error(error_msg)
-                job_store['status'][job_id] = 'error'
-                job_store['errors'][job_id] = error_msg
-                return
-        
-        elif file_extension in ['.pdf']:
-            # PDF files using pypdf
-            logger.info("Processing as PDF file")
-            try:
-                import pypdf
-                logger.info("Opening PDF file with pypdf")
-                pdf_reader = pypdf.PdfReader(temp_filepath)
-                logger.info(f"PDF has {len(pdf_reader.pages)} pages")
-                
-                content = ""
-                for i, page in enumerate(pdf_reader.pages):
-                    logger.info(f"Extracting text from page {i+1}/{len(pdf_reader.pages)}")
-                    page_text = page.extract_text()
-                    logger.info(f"Extracted {len(page_text)} characters from page {i+1}")
-                    content += page_text + "\n"
-                
-                if not content.strip():
-                    error_msg = "The PDF appears to be image-based or doesn't contain extractable text."
-                    logger.warning(error_msg)
-                    job_store['status'][job_id] = 'error'
-                    job_store['errors'][job_id] = error_msg
-                    return
-                
-                logger.info(f"Successfully processed PDF with total {len(content)} characters")
-            except ImportError:
-                error_msg = "Cannot process PDF files. The pypdf library is not installed."
-                logger.error(error_msg)
-                job_store['status'][job_id] = 'error'
-                job_store['errors'][job_id] = error_msg
-                return
-            except Exception as e:
-                error_msg = f"Error processing PDF: {str(e)}"
-                logger.error(error_msg)
-                logger.error(traceback.format_exc())
-                job_store['status'][job_id] = 'error'
-                job_store['errors'][job_id] = error_msg
-                return
-        
-        else:
-            error_msg = f"Unsupported file format: {file_extension}"
-            logger.warning(error_msg)
-            job_store['status'][job_id] = 'error'
-            job_store['errors'][job_id] = error_msg
-            return
+        # Process the file using Mistral AI OCR
+        try:
+            from services.mistral_file_processor import mistral_processor
+            
+            logger.info("Processing file with Mistral AI OCR service")
+            content, metadata = mistral_processor.process_file(temp_filepath, file.filename)
+            
+            logger.info(f"Mistral AI OCR completed successfully")
+            logger.info(f"Extracted content: {len(content)} characters")
+            logger.info(f"Metadata: {metadata}")
+            
+        except Exception as e:
+            logger.error(f"Mistral AI OCR processing failed: {str(e)}")
+            logger.error(traceback.format_exc())
+            
+            # Fallback to legacy processing methods
+            logger.info("Falling back to legacy file processing methods")
+            content = ""
+            metadata = {"processed_with": "legacy_fallback", "error": str(e)}
+            
+            # Get file extension for fallback processing
+            file_extension = os.path.splitext(file.filename)[1].lower()
+            logger.info(f"File extension: {file_extension}")
+            
+            if file_extension in ['.txt', '.md']:
+                # Plain text files
+                logger.info("Processing as text file (fallback)")
+                with open(temp_filepath, 'r', encoding='utf-8', errors='replace') as f:
+                    content = f.read()
+                logger.info(f"Read text file ({len(content)} characters)")
+            
+            elif file_extension in ['.docx']:
+                # Word documents using docx library
+                logger.info("Processing as DOCX file (fallback)")
+                try:
+                    import docx
+                    doc = docx.Document(temp_filepath)
+                    paragraphs = [p.text for p in doc.paragraphs]
+                    content = '\n'.join(paragraphs)
+                    logger.info(f"Processed DOCX file ({len(content)} characters)")
+                except ImportError:
+                    logger.error("python-docx library not installed")
+                    return jsonify({"error": "Cannot process DOCX files. The python-docx library is not installed."}), 500
+            
+            elif file_extension in ['.pdf']:
+                # PDF files using pypdf as fallback
+                logger.info("Processing as PDF file (fallback)")
+                try:
+                    import pypdf
+                    logger.info("Opening PDF file with pypdf")
+                    pdf_reader = pypdf.PdfReader(temp_filepath)
+                    logger.info(f"PDF has {len(pdf_reader.pages)} pages")
+                    
+                    content = ""
+                    for i, page in enumerate(pdf_reader.pages):
+                        logger.info(f"Extracting text from page {i+1}/{len(pdf_reader.pages)}")
+                        page_text = page.extract_text()
+                        logger.info(f"Extracted {len(page_text)} characters from page {i+1}")
+                        content += page_text + "\n"
+                    
+                    if not content.strip():
+                        logger.warning("PDF extraction returned empty content")
+                        return jsonify({
+                            "error": "The PDF appears to be image-based or doesn't contain extractable text. Mistral AI OCR also failed. Please try a different format."
+                        }), 400
+                    
+                    logger.info(f"Successfully processed PDF with total {len(content)} characters")
+                except ImportError:
+                    logger.error("pypdf library not installed")
+                    return jsonify({
+                        "error": "Cannot process PDF files. The pypdf library is not installed."
+                    }), 500
+                except Exception as pdf_e:
+                    logger.error(f"Error processing PDF with fallback: {str(pdf_e)}")
+                    logger.error(traceback.format_exc())
+                    return jsonify({
+                        "error": f"Error processing PDF: {str(pdf_e)}"
+                    }), 500
+            
+            else:
+                logger.error(f"Unsupported file format for fallback: {file_extension}")
+                return jsonify({"error": f"Unsupported file format: {file_extension}. Mistral AI OCR also failed."}), 400
+            
+            if not content.strip():
+                return jsonify({
+                    "error": "Could not extract any content from the file using either Mistral AI OCR or fallback methods."
+                }), 400
         
         # Clean up the temporary file
         try:
@@ -628,12 +652,11 @@ def process_srs_file_async(job_id, temp_filepath, filename, extract_requirements
         except Exception as e:
             logger.warning(f"Could not remove temporary file: {str(e)}")
         
-        # Store the original content
-        job_store['progress'][job_id] = 30
-        result = {
-            "original_content": content,
-            "content": content
-        }
+        # Store the original content in the session
+        session['uploaded_srs_content'] = content
+        session['file_metadata'] = metadata
+        logger.info("Stored original content and metadata in session")
+
         
         # If extraction is requested, extract requirements using LLMs
         if extract_requirements:
@@ -667,23 +690,36 @@ def process_srs_file_async(job_id, temp_filepath, filename, extract_requirements
                     "extracted_requirements": extracted_requirements,
                     "requirements_count": requirements_count,
                     "context": context_result,
-                    "message": f"Successfully extracted {requirements_count} requirements from the document."
+                    "metadata": metadata,
+                    "message": f"Successfully extracted {requirements_count} requirements from the document using {metadata.get('processed_with', 'unknown')} processing."
                 })
                 
             except Exception as e:
                 logger.error(f"Error extracting requirements: {str(e)}")
                 logger.error(traceback.format_exc())
                 # Fall back to returning the raw content
-                result.update({
+                return jsonify({
+                    "success": False,
+                    "original_content": content,
+                    "content": content,
+                    "metadata": metadata,
+
                     "error": f"Could not extract requirements: {str(e)}",
-                    "message": "Failed to extract requirements. Returning the original document content."
+                    "message": f"Failed to extract requirements. Returning the original document content processed with {metadata.get('processed_with', 'unknown')}."
                 })
         
-        # Store the result and update job status
-        job_store['results'][job_id] = result
-        job_store['status'][job_id] = 'completed'
-        job_store['progress'][job_id] = 100
-        logger.info(f"Job {job_id} completed successfully")
+        # If no extraction requested, just return the content
+        logger.info("No extraction requested, returning original content")
+        session['requirements'] = content
+        
+        return jsonify({
+            "success": True,
+            "original_content": content,
+            "content": content,
+            "metadata": metadata,
+            "message": f"File uploaded and processed successfully using {metadata.get('processed_with', 'unknown')}."
+        })
+
         
     except Exception as e:
         logger.error(f"Error in async processing: {str(e)}")
